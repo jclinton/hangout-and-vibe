@@ -19,6 +19,7 @@ from claude_agent_sdk.types import (
     PreToolUseHookInput,
     HookContext,
     SyncHookJSONOutput,
+    SandboxSettings,
 )
 from config import (
     DATA_DIR,
@@ -186,6 +187,7 @@ class HangoutAgent:
                     HookMatcher(
                         matcher=None,  # Match all tools
                         hooks=[pre_tool_use_hook],
+                        timeout=30.0,  # 30 second timeout for permission checks
                     )
                 ]
             },
@@ -208,6 +210,19 @@ class HangoutAgent:
                 ),
             },
             cwd=str(DATA_DIR),
+            # Sandbox provides defense-in-depth for Bash commands
+            # Even though hooks restrict to "sleep <N>", sandbox adds OS-level isolation
+            sandbox=SandboxSettings(
+                enabled=True,
+                autoAllowBashIfSandboxed=True,  # Auto-approve since sandbox isolates
+                excludedCommands=[],  # No commands bypass sandbox
+                allowUnsandboxedCommands=False,  # Never allow unsandboxed execution
+                network={
+                    "allowLocalBinding": False,  # No binding to local ports
+                    "allowUnixSockets": [],  # No unix socket access
+                    "allowAllUnixSockets": False,
+                },
+            ),
         )
 
     @property

@@ -2,7 +2,10 @@
 
 import base64
 import io
+import ipaddress
 import logging
+import socket
+from urllib.parse import urlparse
 from typing import Any
 
 import aiohttp
@@ -38,6 +41,88 @@ MIME_TO_PIL_FORMAT = {
     "image/gif": "GIF",
     "image/webp": "WEBP",
 }
+
+# SSRF Protection: Blocked IP ranges
+# These networks should never be accessed by the image fetcher
+BLOCKED_IP_NETWORKS = [
+    # Loopback addresses
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("::1/128"),
+    # Private networks (RFC 1918)
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    # Link-local addresses
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("fe80::/10"),
+    # Reserved/special addresses
+    ipaddress.ip_network("0.0.0.0/8"),  # "This" network
+    ipaddress.ip_network("100.64.0.0/10"),  # Carrier-grade NAT
+    ipaddress.ip_network("192.0.0.0/24"),  # IETF Protocol Assignments
+    ipaddress.ip_network("192.0.2.0/24"),  # TEST-NET-1
+    ipaddress.ip_network("198.51.100.0/24"),  # TEST-NET-2
+    ipaddress.ip_network("203.0.113.0/24"),  # TEST-NET-3
+    ipaddress.ip_network("224.0.0.0/4"),  # Multicast
+    ipaddress.ip_network("240.0.0.0/4"),  # Reserved for future use
+    ipaddress.ip_network("255.255.255.255/32"),  # Broadcast
+    # IPv6 special addresses
+    ipaddress.ip_network("::/128"),  # Unspecified
+    ipaddress.ip_network("fc00::/7"),  # Unique local addresses
+    ipaddress.ip_network("ff00::/8"),  # Multicast
+]
+
+
+def validate_url_for_ssrf(url: str) -> tuple[bool, str]:
+    """Validate a URL to prevent SSRF attacks.
+
+    Checks that the URL:
+    1. Uses http or https scheme
+    2. Has a valid hostname
+    3. Does not resolve to internal/private IP addresses
+
+    Args:
+        url: The URL to validate
+
+    Returns:
+        Tuple of (is_valid, error_message). If valid, error_message is empty.
+    """
+    try:
+        parsed = urlparse(url)
+    except Exception as e:
+        return False, f"Invalid URL format: {e}"
+
+    # Check scheme
+    if parsed.scheme not in ("http", "https"):
+        return False, f"Invalid scheme '{parsed.scheme}'. Only http/https allowed."
+
+    # Check hostname exists
+    hostname = parsed.hostname
+    if not hostname:
+        return False, "No hostname in URL"
+
+    # Resolve hostname to IP addresses
+    try:
+        # Get all IP addresses for the hostname
+        addr_info = socket.getaddrinfo(hostname, None, socket.AF_UNSPEC, socket.SOCK_STREAM)
+        resolved_ips = set()
+        for family, _, _, _, sockaddr in addr_info:
+            ip_str = sockaddr[0]
+            resolved_ips.add(ip_str)
+    except socket.gaierror as e:
+        return False, f"DNS resolution failed for '{hostname}': {e}"
+
+    # Check each resolved IP against blocked networks
+    for ip_str in resolved_ips:
+        try:
+            ip = ipaddress.ip_address(ip_str)
+            for blocked_network in BLOCKED_IP_NETWORKS:
+                if ip in blocked_network:
+                    return False, f"Blocked: '{hostname}' resolves to internal IP {ip_str}"
+        except ValueError:
+            # Skip invalid IP addresses
+            continue
+
+    return True, ""
 
 
 def resize_image_if_needed(image_data: bytes, content_type: str) -> tuple[bytes, str]:
@@ -117,6 +202,15 @@ async def fetch_image(args: dict[str, Any]) -> dict[str, Any]:
     if not url:
         return {
             "content": [{"type": "text", "text": "Error: No URL provided"}],
+            "is_error": True,
+        }
+
+    # SSRF protection: validate URL before fetching
+    is_valid, error_msg = validate_url_for_ssrf(url)
+    if not is_valid:
+        logger.warning(f"FetchImage: SSRF blocked - {error_msg}")
+        return {
+            "content": [{"type": "text", "text": f"Security error: {error_msg}"}],
             "is_error": True,
         }
 
